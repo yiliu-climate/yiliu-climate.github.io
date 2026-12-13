@@ -25,7 +25,9 @@ jobs:
 
       - name: Read the public Google Scholar profile once
         run: |
-          curl -fsS --max-time 45 'https://scholar.google.com/citations?user=lEMVg_4AAAAJ&hl=en&pagesize=100' -o "$RUNNER_TEMP/scholar.html"
+          timeout 60 google-chrome --headless --dump-dom \
+            'https://scholar.google.com/citations?user=lEMVg_4AAAAJ&hl=en&pagesize=100' \
+            > "$RUNNER_TEMP/scholar.html"
 
       - name: Match papers by Scholar ID and verify all metrics
         run: |
