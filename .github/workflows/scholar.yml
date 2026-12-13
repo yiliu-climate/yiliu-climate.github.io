@@ -1,12 +1,12 @@
 name: Sync Google Scholar
 
 on:
-  schedule:
-    - cron: '17 23 * * *'  # 07:17 Hong Kong / Beijing time
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/scholar.yml']
+    inputs:
+      metrics:
+        description: 'Verified Google Scholar JSON (date, total, h, papers by full Scholar ID)'
+        required: true
+        type: string
 
 concurrency: google-scholar-sync
 
@@ -23,85 +23,51 @@ jobs:
         with:
           ref: main
 
-      - name: Read the public Google Scholar profile once
+      - name: Check Scholar IDs, date and metrics before updating the page
+        env:
+          METRICS: ${{ inputs.metrics }}
         run: |
-          timeout 60 google-chrome --headless --dump-dom \
-            'https://scholar.google.com/citations?user=lEMVg_4AAAAJ&hl=en&pagesize=100' \
-            > "$RUNNER_TEMP/scholar.html"
-
-      - name: Match papers by Scholar ID and verify all metrics
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q --only-binary=:all: lxml==6.1.1
-          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
-          import os, re
+          python3 - <<'PY'
+          import json, os, re
           from datetime import datetime
           from pathlib import Path
-          from urllib.parse import parse_qs, urlsplit
           from zoneinfo import ZoneInfo
-          from lxml import html
 
-          def number(text):
-              text = text.strip()
-              if not re.fullmatch(r'[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+', text):
-                  raise ValueError("Unexpected citation value")
-              return int(text.replace(',', ''))
+          def unique(items):
+              if len(dict(items)) != len(items):
+                  raise ValueError("Duplicate field or Scholar ID")
+              return dict(items)
 
-          def update(page, profile, today):
-              doc = html.fromstring(profile, parser=html.HTMLParser(encoding='utf-8'))
-              if doc.xpath('string(//*[@id="gsc_prf_in"])').strip() != 'Yi Liu':
-                  raise ValueError("Scholar did not return the expected profile")
-              rows = [[cell.text_content().strip() for cell in tr.xpath('./td|./th')]
-                      for tr in doc.xpath('//*[@id="gsc_rsb_st"]//tr')]
-              if not rows or rows[0].count('All') != 1:
-                  raise ValueError("Missing All column")
-              col = rows[0].index('All')
-              for label, key in [('Total citations', 'Citations'), ('h-index', 'h-index')]:
-                  value, = [number(row[col]) for row in rows[1:] if row and row[0] == key]
-                  if not value:
-                      raise ValueError("Empty Scholar summary")
+          def update(page, data, today):
+              if data["date"] != today:
+                  raise ValueError("Expected today's Google Scholar profile")
+              total, h, counts = data["total"], data["h"], data["papers"]
+              if type(total) is not int or type(h) is not int or not 0 < h <= total:
+                  raise ValueError("Invalid Scholar All column")
+              if not isinstance(counts, dict) or not counts:
+                  raise ValueError("Missing article counts")
+              if any(type(n) is not int or not 0 <= n <= total for n in counts.values()):
+                  raise ValueError("Invalid citation value")
+
+              pattern = r'(<strong data-scholar-id="(lEMVg_4AAAAJ:[\w-]+)">)[0-9,]+(</strong>)'
+              ids = [m[2] for m in re.finditer(pattern, page)]
+              if len(ids) != len(set(ids)) or len(ids) != page.count('class="publication-citations"'):
+                  raise ValueError("Missing or duplicate website IDs")
+              if set(ids) != counts.keys():
+                  raise ValueError("Scholar IDs do not match the published papers")
+              page = re.sub(pattern, lambda m: f'{m[1]}{counts[m[2]]:,}{m[3]}', page)
+              for label, value in [('Total citations', total), ('h-index', h)]:
                   pattern = rf'(<dt>{label}</dt>\s*<dd>)[0-9,]+(</dd>)'
                   page, n = re.subn(pattern, rf'\g<1>{value:,}\g<2>', page)
                   if n != 1:
                       raise ValueError(f"Expected one {label} field")
-                  print(f"{label} = {value}")
-
-              pattern = r'(<strong data-scholar-id="(lEMVg_4AAAAJ:[\w-]+)">)([0-9,]+)(</strong>)'
-              current = {m[2]: number(m[3]) for m in re.finditer(pattern, page)}
-              if not current or len(current) != page.count('class="publication-citations"'):
-                  raise ValueError("Missing or duplicate paper IDs on the website")
-              counts = {}
-              for tr in doc.xpath('//*[@id="gsc_a_b"]//tr'):
-                  links = tr.xpath('.//a[@class="gsc_a_at"]/@href')
-                  if not links:
-                      continue
-                  paper = parse_qs(urlsplit(links[0]).query).get('citation_for_view', [None])[0]
-                  if paper not in current:
-                      continue
-                  if paper in counts:
-                      raise ValueError("Duplicate Scholar record")
-                  link, = tr.xpath('.//a[contains(concat(" ", normalize-space(@class), " "), " gsc_a_ac ")]')
-                  text = link.text_content().strip()
-                  # Scholar renders an uncited paper as an empty link with href="".
-                  if not text and link.get('href') == '' and current[paper] == 0:
-                      counts[paper] = 0
-                  else:
-                      counts[paper] = number(text)
-              if current.keys() != counts.keys():
-                  raise ValueError(f"Missing Scholar IDs: {sorted(current.keys() - counts.keys())}")
-              print(f"Verified {len(counts)} papers")
-              page = re.sub(pattern, lambda m: f'{m[1]}{counts[m[2]]:,}{m[4]}', page)
-              # Keep a non-visible verification date without changing the layout.
-              marker = r'(<dl class="publication-summary")(?: data-scholar-checked="[^"]*")?'
-              page, n = re.subn(marker, rf'\g<1> data-scholar-checked="{today}"', page)
-              if n != 1:
-                  raise ValueError("Unexpected publication summary")
+              print(f"Verified {len(ids)} papers. Total citations = {total}, h-index = {h}")
               return page
 
-          profile = (Path(os.environ['RUNNER_TEMP']) / 'scholar.html').read_bytes()
+          data = json.loads(os.environ['METRICS'], object_pairs_hook=unique)
           site = Path('publications.html')
-          today = datetime.now(ZoneInfo('Asia/Hong_Kong')).date()
-          site.write_text(update(site.read_text(), profile, today))
+          today = datetime.now(ZoneInfo('Asia/Hong_Kong')).date().isoformat()
+          site.write_text(update(site.read_text(), data, today))
           PY
 
       - name: Publish verified values to GitHub Pages
