@@ -1,12 +1,14 @@
 name: Sync Google Scholar
 
 on:
+  schedule:
+    - cron: '17 23 * * *' # Daily at 07:17 Hong Kong / Beijing time
   workflow_dispatch:
     inputs:
       metrics:
-        description: 'Verified Google Scholar JSON (date, total, h, papers by full Scholar ID)'
-        required: true
+        description: 'Optional verified JSON (date, total, h, papers). Leave blank for automatic lookup.'
         type: string
+        required: false
 
 concurrency: google-scholar-sync
 
@@ -23,72 +25,171 @@ jobs:
         with:
           ref: main
 
-      - name: Check Scholar IDs, date and metrics before updating the page
+      - name: Fetch Yi Liu's public Scholar profile once
+        if: github.event_name == 'schedule' || inputs.metrics == ''
+        env:
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import urlopen
+
+          key = os.environ.get('SERPAPI_API_KEY', '').strip()
+          if not key:
+              raise SystemExit('Set SERPAPI_API_KEY in the repository Actions secrets.')
+          query = urlencode(dict(engine='google_scholar_author', author_id='lEMVg_4AAAAJ',
+                                 hl='en', num=100, no_cache='true', output='html', api_key=key))
+          try:
+              with urlopen('https://serpapi.com/search?' + query, timeout=90) as response:
+                  profile = response.read()
+          except HTTPError as error:
+              raise SystemExit(f'Scholar lookup failed (HTTP {error.code}).') from None
+          except Exception:
+              raise SystemExit('Could not retrieve the Scholar profile.') from None
+          (Path(os.environ['RUNNER_TEMP']) / 'scholar.html').write_bytes(profile)
+          PY
+
+      - name: Validate the All column and every linked paper before updating
         env:
           METRICS: ${{ inputs.metrics }}
         run: |
-          python3 - <<'PY'
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --only-binary=:all: lxml==6.1.1
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
           import json, os, re
           from datetime import datetime
           from pathlib import Path
+          from urllib.parse import parse_qs, urlsplit
           from zoneinfo import ZoneInfo
+          from lxml import html
+
+          def number(value):
+              value = value.strip()
+              if not re.fullmatch(r'[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+', value):
+                  raise ValueError("Unclear citation count")
+              return int(value.replace(',', ''))
 
           def unique(items):
               if len(dict(items)) != len(items):
-                  raise ValueError("Duplicate field or Scholar ID")
+                  raise ValueError("Duplicate key or Scholar ID")
               return dict(items)
 
-          def update(page, data, today):
-              if data["date"] != today:
-                  raise ValueError("Expected today's Google Scholar profile")
-              total, h, counts = data["total"], data["h"], data["papers"]
+          def fetch_counts(profile, current, today):
+              doc = html.fromstring(profile, parser=html.HTMLParser(encoding='utf-8'))
+              name, = doc.xpath('//*[@id="gsc_prf_in"]')
+              if name.text_content().strip() != 'Yi Liu' or doc.xpath('//*[@id="captcha" or @id="gs_captcha_ccl"]'):
+                  raise ValueError("Expected Yi Liu's public Scholar profile")
+              rows = [[c.text_content().strip() for c in r.xpath('./td|./th')]
+                      for r in doc.xpath('//*[@id="gsc_rsb_st"]//tr')]
+              if not rows or rows[0].count('All') != 1:
+                  raise ValueError('Missing or ambiguous All column')
+              col = rows[0].index('All')
+              def metric(label):
+                  result, = [number(r[col]) for r in rows[1:] if r and r[0] == label]
+                  return result
+
+              papers = {}
+              for row in doc.xpath('//*[@id="gsc_a_b"]//tr'):
+                  title, = row.find_class('gsc_a_at')
+                  query = parse_qs(urlsplit(title.get('href', '')).query, keep_blank_values=True)
+                  sid, = query.get('citation_for_view', [])
+                  if not re.fullmatch(r'lEMVg_4AAAAJ:[A-Za-z0-9_-]+', sid):
+                      raise ValueError('Invalid Scholar ID')
+                  if sid not in current:
+                      continue
+                  if sid in papers:
+                      raise ValueError('Duplicate Scholar paper')
+                  link, = row.find_class('gsc_a_ac')
+                  text = link.text_content().strip()
+                  if not text and link.get('href') == '' and current[sid] == 0:
+                      papers[sid] = 0
+                  else:
+                      papers[sid] = number(text)
+              return dict(date=today, total=metric('Citations'), h=metric('h-index'), papers=papers)
+
+          def update(page, raw, profile, today):
+              site = html.fromstring(page)
+              entries = [li for ul in site.find_class('publication-list') for li in ul.xpath('./li')]
+              peer, = site.xpath('//dt[normalize-space()="Peer-reviewed publications"]/following-sibling::*[1][self::dd]')
+              current = {}
+              accepted = 0
+              for li in entries:
+                  badges = li.find_class('publication-citations')
+                  links = li.xpath('descendant-or-self::*[@data-scholar-id]')
+                  if not badges and not links and li.get('data-status') == 'accepted':
+                      label, = li.find_class('entry-year')
+                      if label.text_content().strip() == 'Accepted':
+                          accepted += 1
+                          continue
+                  badge, = badges
+                  field, = links
+                  if badge not in field.iterancestors():
+                      raise ValueError('Scholar ID is outside its citation badge')
+                  sid = field.get('data-scholar-id')
+                  if not re.fullmatch(r'lEMVg_4AAAAJ:[A-Za-z0-9_-]+', sid) or sid in current:
+                      raise ValueError('Invalid or duplicate website ID')
+                  current[sid] = number(field.text_content())
+              if (not current or len(current) + accepted != number(peer.text_content())
+                      or len(current) != len(site.xpath('//*[@data-scholar-id]'))
+                      or len(current) != len(site.find_class('publication-citations'))):
+                  raise ValueError('Publication list and citation badges do not match')
+
+              data = json.loads(raw, object_pairs_hook=unique) if raw else fetch_counts(profile, current, today)
+              if set(data) != {'date', 'total', 'h', 'papers'} or data['date'] != today:
+                  raise ValueError('Unexpected fields or date')
+              total, h, counts = data['total'], data['h'], data['papers']
               if type(total) is not int or type(h) is not int or not 0 < h <= total:
-                  raise ValueError("Invalid Scholar All column")
-              if not isinstance(counts, dict) or not counts:
-                  raise ValueError("Missing article counts")
+                  raise ValueError('Invalid Scholar All column')
+              if not isinstance(counts, dict) or counts.keys() != current.keys():
+                  raise ValueError('Scholar IDs do not match the website')
               if any(type(n) is not int or not 0 <= n <= total for n in counts.values()):
-                  raise ValueError("Invalid citation value")
+                  raise ValueError('Invalid citation count')
 
               pattern = r'(<strong data-scholar-id="(lEMVg_4AAAAJ:[\w-]+)">)[0-9,]+(</strong>)'
-              ids = [m[2] for m in re.finditer(pattern, page)]
-              if len(ids) != len(set(ids)) or len(ids) != page.count('class="publication-citations"'):
-                  raise ValueError("Missing or duplicate website IDs")
-              if set(ids) != counts.keys():
-                  raise ValueError("Scholar IDs do not match the published papers")
+              if [m[2] for m in re.finditer(pattern, page)] != list(current):
+                  raise ValueError('Unexpected badge markup')
               page = re.sub(pattern, lambda m: f'{m[1]}{counts[m[2]]:,}{m[3]}', page)
               for label, value in [('Total citations', total), ('h-index', h)]:
                   pattern = rf'(<dt>{label}</dt>\s*<dd>)[0-9,]+(</dd>)'
                   page, n = re.subn(pattern, rf'\g<1>{value:,}\g<2>', page)
                   if n != 1:
-                      raise ValueError(f"Expected one {label} field")
-              print(f"Verified {len(ids)} papers. Total citations = {total}, h-index = {h}")
+                      raise ValueError(f'Expected one {label} field')
+              print(f'Verified {len(counts)} papers and {accepted} unlinked accepted papers. Citations {total}, h-index {h}.')
               return page
 
-          data = json.loads(os.environ['METRICS'], object_pairs_hook=unique)
+          raw = os.environ.get('METRICS', '')
+          profile = None if raw else (Path(os.environ['RUNNER_TEMP']) / 'scholar.html').read_bytes()
           site = Path('publications.html')
           today = datetime.now(ZoneInfo('Asia/Hong_Kong')).date().isoformat()
-          site.write_text(update(site.read_text(), data, today))
+          original = site.read_text()
+          updated = update(original, raw, profile, today)
+          if original != updated:
+              site.write_text(updated)
           PY
 
-      - name: Publish verified values to GitHub Pages
+      - name: Publish and verify changed values on GitHub Pages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! git diff --quiet -- publications.html; then
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add -- publications.html
-            git commit -m 'Refresh Google Scholar metrics'
-            git push origin HEAD:main
+          if git diff --quiet -- publications.html; then
+            echo 'All citation metrics are unchanged.'
+            exit 0
           fi
-          # A push using GITHUB_TOKEN does not start a Pages build by itself.
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- publications.html
+          git commit -m 'Refresh Google Scholar metrics'
+          git push origin HEAD:main
           gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
           for attempt in {1..12}; do
             sleep 15
             if curl -fsS --max-time 10 "https://yiliu-climate.github.io/publications.html?sync=$GITHUB_RUN_ID-$attempt" | cmp -s publications.html -; then
-              echo 'The public page matches the verified publication list.'
+              echo 'Verified the published page.'
               exit 0
             fi
           done
-          echo '::error::Could not verify the new version on GitHub Pages.'
+          echo '::error::Could not verify the published version on GitHub Pages.'
           exit 1
