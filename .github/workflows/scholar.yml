@@ -110,12 +110,39 @@ jobs:
                       papers[sid] = number(text)
               return dict(date=today, total=metric('Citations'), h=metric('h-index'), papers=papers)
 
+          def discover_papers(page, profile):
+              # Only link a pending DOI when one profile entry has the exact title.
+              def key(text):
+                  return ' '.join(text.casefold().replace('–', '-').replace('‐', '-').replace('‑', '-').split())
+
+              doc = html.fromstring(profile, parser=html.HTMLParser(encoding='utf-8'))
+              for field in html.fromstring(page).xpath('//*[@data-scholar-pending]'):
+                  doi = field.get('data-scholar-pending')
+                  li = field.xpath('ancestor::li[1]')[0]
+                  title, = li.xpath('./div/h3/a')
+                  if title.get('href') != 'https://doi.org/' + doi:
+                      continue
+                  matches = [a for row in doc.xpath('//*[@id="gsc_a_b"]//tr') for a in row.find_class('gsc_a_at')
+                             if key(a.text_content()) == key(title.text_content())]
+                  if len(matches) != 1:
+                      continue
+                  ids = parse_qs(urlsplit(matches[0].get('href', '')).query).get('citation_for_view', [])
+                  if len(ids) != 1 or not re.fullmatch(r'lEMVg_4AAAAJ:[A-Za-z0-9_-]+', ids[0]):
+                      continue
+                  if f'data-scholar-id="{ids[0]}"' in page:
+                      continue
+                  old = f'<strong data-scholar-pending="{doi}" title="Awaiting Google Scholar indexing">—</strong>'
+                  page = page.replace(old, f'<strong data-scholar-id="{ids[0]}">0</strong>', 1)
+              return page
+
           def update(page, raw, profile, today):
+              if not raw and 'data-scholar-pending' in page:
+                  page = discover_papers(page, profile)
               site = html.fromstring(page)
               entries = [li for ul in site.find_class('publication-list') for li in ul.xpath('./li')]
               peer, = site.xpath('//dt[normalize-space()="Peer-reviewed publications"]/following-sibling::*[1][self::dd]')
               current = {}
-              accepted = 0
+              accepted = pending = 0
               for li in entries:
                   badges = li.find_class('publication-citations')
                   links = li.xpath('descendant-or-self::*[@data-scholar-id]')
@@ -124,6 +151,13 @@ jobs:
                       if label.text_content().strip() == 'Accepted':
                           accepted += 1
                           continue
+                  if not links and li.xpath('.//*[@data-scholar-pending]'):
+                      badge, = badges
+                      field, = badge.xpath('./strong[@data-scholar-pending]')
+                      if field.text_content().strip() != '—':
+                          raise ValueError('Unexpected pending citation count')
+                      pending += 1
+                      continue
                   badge, = badges
                   field, = links
                   if badge not in field.iterancestors():
@@ -132,9 +166,9 @@ jobs:
                   if not re.fullmatch(r'lEMVg_4AAAAJ:[A-Za-z0-9_-]+', sid) or sid in current:
                       raise ValueError('Invalid or duplicate website ID')
                   current[sid] = number(field.text_content())
-              if (not current or len(current) + accepted != number(peer.text_content())
+              if (not current or len(current) + accepted + pending != number(peer.text_content())
                       or len(current) != len(site.xpath('//*[@data-scholar-id]'))
-                      or len(current) != len(site.find_class('publication-citations'))):
+                      or len(current) + pending != len(site.find_class('publication-citations'))):
                   raise ValueError('Publication list and citation badges do not match')
 
               data = json.loads(raw, object_pairs_hook=unique) if raw else fetch_counts(profile, current, today)
@@ -157,7 +191,7 @@ jobs:
                   page, n = re.subn(pattern, rf'\g<1>{value:,}\g<2>', page)
                   if n != 1:
                       raise ValueError(f'Expected one {label} field')
-              print(f'Verified {len(counts)} papers and {accepted} unlinked accepted papers. Citations {total}, h-index {h}.')
+              print(f'Verified {len(counts)} papers plus {pending} pending and {accepted} accepted papers. Citations {total}, h-index {h}.')
               return page
 
           raw = os.environ.get('METRICS', '')
